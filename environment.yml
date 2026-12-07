@@ -8,7 +8,7 @@ dependencies:
   - distgen
   - impact-t=*=mpi_openmpi*
   #- impact-t=*=mpi_mpich*
-  - impact-z=*=mpi_openmpi*
+  - impact-z >=2.8 mpi_openmpi*
   # - impact-z=*=mpi_mpich*
   - jupyter_bokeh
   - lume-base>=0.4.4
