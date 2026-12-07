@@ -13,6 +13,7 @@ from typing import (
     ClassVar,
     Literal,
     NamedTuple,
+    Self,
     TypeVar,
     Union,
     cast,
@@ -26,7 +27,7 @@ import pydantic.alias_generators
 from beamphysics import ParticleGroup
 from beamphysics.particles import c_light
 from scipy.constants import e
-from typing_extensions import Protocol, Self, runtime_checkable
+from typing_extensions import Protocol, runtime_checkable
 
 from lume import tools as lume_tools
 

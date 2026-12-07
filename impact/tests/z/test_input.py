@@ -6,7 +6,15 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 
-from ...z.input import Drift, ImpactZInput, Quadrupole, WriteFull
+from ...z.input import (
+    BeamEnergySpread,
+    Dipole,
+    Drift,
+    ImpactZInput,
+    InputElement,
+    Quadrupole,
+    WriteFull,
+)
 from ...z.parsers import parse_input_line
 
 logger = logging.getLogger(__name__)
@@ -356,3 +364,59 @@ def test_check_names():
 
     assert i1.wiggler.name == "UND"
     assert i1.write_fulls.name == ["initial_particles", "WRITE_END", "final_particles"]
+
+
+@pytest.mark.parametrize(
+    ("map_steps", "enabled", "expected_map_steps"),
+    [
+        pytest.param(20, True, 1001, id="enable"),
+        pytest.param(2000, True, 2000, id="enable-keep"),
+        pytest.param(2000, False, 0, id="disable"),
+        pytest.param(20, False, 20, id="disable-keep"),
+    ],
+)
+def test_dipole_exact_bend_model(
+    map_steps: int, enabled: bool, expected_map_steps: int
+) -> None:
+    dipole = Dipole(length=1.0, angle=0.1, map_steps=map_steps)
+    dipole.set_exact_bend_model(enabled)
+    assert dipole.map_steps == expected_map_steps
+    assert dipole.exact_bend_model is enabled
+
+
+def test_beam_energy_spread_legacy_line() -> None:
+    ele = InputElement.from_line("0. 0 0 -20 0.014 1000.0 /")
+    assert isinstance(ele, BeamEnergySpread)
+    assert ele.energy_spread == 1000.0
+    assert ele.mode == 0.0
+    assert not ele.ibs_enabled
+
+
+def test_beam_energy_spread_set_ibs() -> None:
+    ele = BeamEnergySpread.with_ibs(coulomb_log=10.0, slices=50)
+    assert ele.ibs_enabled
+    assert (ele.map_steps, ele.energy_spread, ele.mode) == (50, 10.0, 1.0)
+    assert InputElement.from_line(ele.to_line(with_description=False)) == ele
+
+    ele.set_ibs(False)
+    assert not ele.ibs_enabled
+    assert ele.mode == -1.0
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({}, id="missing-args"),
+        pytest.param({"coulomb_log": 10.0, "slices": 1}, id="too-few-slices"),
+    ],
+)
+def test_beam_energy_spread_set_ibs_invalid(kwargs: dict) -> None:
+    ele = BeamEnergySpread()
+    with pytest.raises(ValueError):
+        ele.set_ibs(True, **kwargs)
+    assert ele == BeamEnergySpread()
+
+
+def test_beam_energy_spread_ibs_line_requires_slices() -> None:
+    with pytest.raises(ValueError):
+        InputElement.from_line("0. 0 0 -20 0.0 10.0 1.0 /")
