@@ -13,6 +13,7 @@ from typing import (
     ClassVar,
     Literal,
     NamedTuple,
+    Self,
     TypeVar,
     Union,
     cast,
@@ -372,8 +373,13 @@ class Dipole(InputElement, element_id=4, has_input_file=True):
         Number of space-charge kicks through the beamline element. Each
         "step" consists of a half-step, a space-charge kick, and another half-step.
     map_steps : int
-        Number of "map steps". Each half-step involves computing a map for that
-        half-element which is computed by numerical integration.
+        Selects the bend model (IMPACT-Z >= 2.8):
+        - `map_steps <= 1000`: TRANSPORT model (`Sector_Dipole` with
+          `Fpol_Dipole`/`Bpol_Dipole` edge maps)
+        - `map_steps > 1000`: 2nd order exact bend model (exact ideal sector
+          body with k1 kicks, and the K. Hwang and S. Y. Lee fringe field
+          model at the entrance/exit)
+        See also `exact_bend_model`.
     angle : float, optional
         Bending angle [rad]. Must be non-zero.
     k1 : float, optional
@@ -381,8 +387,10 @@ class Dipole(InputElement, element_id=4, has_input_file=True):
     input_switch : float, optional
         CSR settings.
         - `input_switch <= 200`: no CSR
-        - `200 < input_switch <=500`: CSR in the bend
-        - `input_switch > 500`: CSR in the bend and the next following drift
+        - `200 < input_switch <=500`: CSR in the bend (steady-state and entrance)
+        - `input_switch > 500`: CSR in the bend and in the downstream elements
+          after the bend. This can be stopped by a 0-length bend with
+          `input_switch <= 500`.
         Ref: https://github.com/impact-lbl/IMPACT-Z/blob/96ae896517bcb83fa741cd203892cb42a88f0e4f/src/Contrl/AccSimulator.f90#L999-L1004
     hgap : float, optional
         Half gap [m].
@@ -422,6 +430,11 @@ class Dipole(InputElement, element_id=4, has_input_file=True):
     qm0 = Bpts%Charge/Bpts%Mass
     r0  = abs(1.0d0/hd0)
     ```
+
+    In the exact bend model (`map_steps > 1000`), IMPACT-Z 2.8 passes `k1`
+    as the Hwang-Lee `h1` argument and `entrance_curvature` /
+    `exit_curvature` as the Hwang-Lee `k3` argument of the entrance / exit
+    fringe maps.
     """
 
     length: float = 0.0
@@ -467,6 +480,26 @@ class Dipole(InputElement, element_id=4, has_input_file=True):
     @property
     def csr_enabled(self) -> bool:
         return self.input_switch > 200.0
+
+    def set_exact_bend_model(self, enabled: bool) -> None:
+        """
+        Select the bend model by way of `map_steps`.
+
+        Parameters
+        ----------
+        enabled : bool
+            Use the 2nd order exact bend model (IMPACT-Z >= 2.8) instead of
+            the TRANSPORT model.
+        """
+        if enabled and self.map_steps <= 1000:
+            self.map_steps = 1001
+        elif not enabled and self.map_steps > 1000:
+            self.map_steps = 0
+
+    @property
+    def exact_bend_model(self) -> bool:
+        """Whether the 2nd order exact bend model is used (`map_steps > 1000`)."""
+        return self.map_steps > 1000
 
 
 class Multipole(InputElement, element_id=5, has_input_file=True):
@@ -1610,7 +1643,8 @@ class BeamShift(InputElement, element_id=-19):
 
 class BeamEnergySpread(InputElement, element_id=-20):
     """
-    Input element: a beam energy spread input element.
+    Input element: increase the beam energy spread, or toggle the analytical
+    intra-beam scattering (IBS) model (IMPACT-Z >= 2.8).
 
     Attributes
     ----------
@@ -1619,12 +1653,24 @@ class BeamEnergySpread(InputElement, element_id=-20):
     steps : int
         Unused.
     map_steps : int
-        Number of "map steps". Each half-step involves computing a map for that
-        half-element which is computed by numerical integration.
+        Number of longitudinal slices used by the analytical IBS model when
+        `mode >= 0.5`. Must be at least 2 in that case. Otherwise unused.
     radius : float
         The radius (not used).
     energy_spread : float
-        The increased energy spread in eV.
+        With `-0.5 < mode < 0.5`, the increase in uncorrelated energy spread
+        (eV). With `mode >= 0.5`, the Coulomb logarithm of the IBS model.
+    mode : float
+        - `-0.5 < mode < 0.5`: instantly increase the uncorrelated energy
+          spread by `energy_spread`, and turn off the IBS model
+        - `mode >= 0.5`: turn on the analytical IBS model (G. Penn) for all
+          subsequent elements
+        - `mode <= -0.5`: turn off the analytical IBS model
+
+    Notes
+    -----
+    The IMPACT-Z 2.8 manual documents the Coulomb logarithm as the `radius`
+    column, but the code reads it from the `energy_spread` column.
     """
 
     length: float = 0.0
@@ -1634,6 +1680,82 @@ class BeamEnergySpread(InputElement, element_id=-20):
 
     radius: float = 0.0
     energy_spread: float = 0.0
+    mode: float = 0.0
+
+    @pydantic.model_validator(mode="after")
+    def _check_ibs_slices(self) -> Self:
+        if self.ibs_enabled and self.map_steps < 2:
+            raise ValueError(
+                f"The IBS model requires at least 2 slices (map_steps); got {self.map_steps}"
+            )
+        return self
+
+    def set_ibs(
+        self,
+        enabled: bool,
+        *,
+        coulomb_log: float | None = None,
+        slices: int | None = None,
+    ) -> None:
+        """
+        Turn the analytical IBS model on or off at this element.
+
+        Parameters
+        ----------
+        enabled : bool
+            Turn the IBS model on (`mode = 1`) or off (`mode = -1`).
+        coulomb_log : float, optional
+            The Coulomb logarithm, stored in `energy_spread`. Required when
+            `enabled`.
+        slices : int, optional
+            Number of longitudinal slices, stored in `map_steps`. Required
+            when `enabled`; must be at least 2.
+        """
+        if not enabled:
+            self.mode = -1.0
+            return
+
+        if coulomb_log is None or slices is None:
+            raise ValueError("coulomb_log and slices are required to enable IBS")
+        if slices < 2:
+            raise ValueError(f"The IBS model requires at least 2 slices; got {slices}")
+
+        # map_steps must be set before mode, as assignment triggers validation.
+        self.map_steps = slices
+        self.energy_spread = coulomb_log
+        self.mode = 1.0
+
+    @classmethod
+    def with_ibs(
+        cls,
+        enabled: bool = True,
+        *,
+        coulomb_log: float | None = None,
+        slices: int | None = None,
+        **kwargs: Any,
+    ) -> Self:
+        """
+        Create an element that turns the analytical IBS model on or off.
+
+        Parameters
+        ----------
+        enabled : bool, optional
+            Turn the IBS model on or off. Defaults to on.
+        coulomb_log : float, optional
+            The Coulomb logarithm. Required when `enabled`.
+        slices : int, optional
+            Number of longitudinal slices. Required when `enabled`.
+        **kwargs
+            Passed to the constructor.
+        """
+        ele = cls(**kwargs)
+        ele.set_ibs(enabled, coulomb_log=coulomb_log, slices=slices)
+        return ele
+
+    @property
+    def ibs_enabled(self) -> bool:
+        """Whether this element turns on the analytical IBS model."""
+        return self.mode >= 0.5
 
 
 class ShiftBeamCentroid(InputElement, element_id=-21):
